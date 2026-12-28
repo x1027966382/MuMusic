@@ -243,9 +243,18 @@ object CrossfadeEngine {
     @Volatile
     private var keepSecondary: Boolean = false
 
-    /** 主卡住、次级正在单独出声期间，暂停轮询，避免新衔接把唯一声源 stop 掉 */
+    /** 主卡住、次级正在单独出声期间，暂停新衔接，避免把唯一声源 stop 掉；tick 仍监控出口 */
     @Volatile
     private var emergencyHold: Boolean = false
+
+    /** emergencyHold 时主/次共同所在条目；主切走或次级播完即退出 hold 恢复主增益 */
+    @Volatile
+    private var emergencyHoldIndex: Int = -1
+
+    /** 次级出声失败重试控制：同一对歌封顶次数 + 冷却，防重试耗掉曲尾（1.4.47） */
+    private var secondaryFailureKey: String = ""
+    private var secondaryFailureCount: Int = 0
+    private var secondaryLastFailureAtMs: Long = 0L
 
     /** 歌词那边是否需要先憋一会儿再写元数据 */
     fun isMetadataQuietPeriod(): Boolean =
@@ -287,6 +296,7 @@ object CrossfadeEngine {
         stopJob()
         abortPreloadIfAny()
         emergencyHold = false
+        emergencyHoldIndex = -1
         retireJob?.cancel()
         retireJob = null
         pollJob = null
@@ -312,12 +322,14 @@ object CrossfadeEngine {
         analysisJob = null
         autoMixPlan = null
         autoMixPairKey = ""
+        val wasHolding = emergencyHold || keepSecondary
         keepSecondary = false
         emergencyHold = false
+        emergencyHoldIndex = -1
         preloadJob?.cancel()
         preloadJob = null
         preloadedId = null
-        if (!isFading && job == null) {
+        if (!isFading && job == null && !wasHolding) {
             try {
                 PlayerHolder.gainProcessor.snapTo(1f)
                 PlayerHolder.playerOrNull?.volume = 1f
@@ -326,6 +338,8 @@ object CrossfadeEngine {
             }
             return
         }
+        // emergencyHold 时 job 已结束但次级还在出声：必须走 resetQuietly 停掉它，
+        // 否则用户手动切歌后两路一起响 / 主增益恢复了次级还拖着。
         stopJob()
         // 必须同步收手：异步复位会晚一拍落地，用户这边已经切歌了，
         // 那边还把增益改回去 / 把次级播放器拉起来，表现就是「切歌变成暂停」。
@@ -341,6 +355,15 @@ object CrossfadeEngine {
 
     /** 复位两路增益并停掉次级（不销毁，供 cancel / 异常退出复用） */
     private fun resetQuietly() {
+        // 先恢复主增益再停次级：任何时刻至少一路有声，绝不两路同时为 0（1.4.47）。
+        try {
+            PlayerHolder.gainProcessor.snapTo(1f)
+            PlayerHolder.eqProcessor.snapToBypass()
+            secondaryEq?.snapToBypass()
+            PlayerHolder.playerOrNull?.volume = 1f
+        } catch (t: Throwable) {
+            AppLog.e(LOG_TAG, "复位主增益异常", t)
+        }
         secondary?.let { sec ->
             try {
                 sec.playWhenReady = false
@@ -356,14 +379,6 @@ object CrossfadeEngine {
             AppLog.e(LOG_TAG, "复位次级增益异常", t)
         }
         preloadedId = null
-        try {
-            PlayerHolder.gainProcessor.snapTo(1f)
-            PlayerHolder.eqProcessor.snapToBypass()
-            secondaryEq?.snapToBypass()
-            PlayerHolder.playerOrNull?.volume = 1f
-        } catch (t: Throwable) {
-            AppLog.e(LOG_TAG, "复位主增益异常", t)
-        }
     }
 
     /**
@@ -411,7 +426,7 @@ object CrossfadeEngine {
         retireJob = s.launch {
             delay(RETIRE_DELAY_MS)
             if (gen != generation) return@launch
-            if (job?.isActive == true || isFading ||
+            if (job?.isActive == true || isFading || emergencyHold ||
                 preloadJob?.isActive == true || preloadedId != null
             ) {
                 AppLog.d(LOG_TAG, "延迟释放跳过：次级已被复用或正在预加载")
@@ -431,6 +446,8 @@ object CrossfadeEngine {
         preloadJob?.cancel()
         preloadJob = null
         preloadedId = null
+        // 次级若已出声，先确保主增益为 1 再停次级，避免两路同时静音。
+        runCatching { PlayerHolder.gainProcessor.snapTo(1f) }
         secondary?.let { sec ->
             try {
                 sec.playWhenReady = false
@@ -452,7 +469,7 @@ object CrossfadeEngine {
      * 察觉，曲尾衔接仍来得及）；播放中离曲尾远 400ms。
      */
     private fun pollDelayMs(): Long {
-        if (job?.isActive == true || isFading) return POLL_MS
+        if (job?.isActive == true || isFading || emergencyHold) return POLL_MS
         val main = PlayerHolder.playerOrNull ?: return 1_000L
         if (!main.isPlaying) return 500L
         val dur = main.duration
@@ -461,8 +478,53 @@ object CrossfadeEngine {
         return if (remaining <= 45_000L) POLL_MS else 400L
     }
 
+    /**
+     * emergencyHold 出口监控（1.4.47）：hold 期间不启动新衔接，
+     * 但必须盯着次级播完 / 主切到下一条 / 用户暂停，任一发生立刻
+     * 恢复主增益（先升主、再停次级）并解除 hold。旧版 tick 直接
+     * return，hold 永不退出，次级播完后主增益仍为 0，下一首无声。
+     */
+    private fun monitorEmergencyHold() {
+        val main = PlayerHolder.playerOrNull
+        val sec = secondary
+        val secState = runCatching { sec?.playbackState }.getOrNull()
+        val secEndedOrIdle = sec == null ||
+            secState == Player.STATE_ENDED || secState == Player.STATE_IDLE
+        val exit = CrossfadeHandoffPolicy.shouldExitEmergencyHold(
+            mainIndex = main?.currentMediaItemIndex ?: -1,
+            heldIndex = emergencyHoldIndex,
+            secondaryEndedOrIdle = secEndedOrIdle,
+            mainPlayWhenReady = main?.playWhenReady == true,
+        )
+        if (!exit) return
+        AppLog.w(
+            LOG_TAG,
+            "emergencyHold 退出：恢复主增益 mainIndex=${main?.currentMediaItemIndex} " +
+                "heldIndex=$emergencyHoldIndex secState=$secState " +
+                "playWhenReady=${main?.playWhenReady}",
+        )
+        emergencyHold = false
+        emergencyHoldIndex = -1
+        keepSecondary = false
+        // 先升主增益再停次级，绝不两路同时为 0。
+        runCatching {
+            PlayerHolder.gainProcessor.snapTo(1f)
+            PlayerHolder.playerOrNull?.volume = 1f
+        }
+        runCatching {
+            sec?.playWhenReady = false
+            sec?.pause()
+            sec?.clearMediaItems()
+            secondaryGain?.snapTo(0f)
+        }
+        scheduleRetire()
+    }
+
     private fun tick() {
-        if (emergencyHold) return
+        if (emergencyHold) {
+            monitorEmergencyHold()
+            return
+        }
         val main = PlayerHolder.playerOrNull ?: return
         if (job?.isActive == true) return
 
@@ -539,10 +601,24 @@ object CrossfadeEngine {
 
         // ---- 混音 ----
         // 3.4.6：提前量按衔接时长自适应，短衔接不提前到曲线尚未开始。
+        // 1.4.47：剩余已小于提前量时绝不再启动/重试次级，直接等自然直切；
+        // 同一对歌次级失败有次数封顶与冷却，防重试耗掉曲尾后两路静音。
         if (remaining <= leadMs) return
         val nextIndex = main.nextMediaItemIndex
         if (nextIndex < 0) return
         val nextItem = runCatching { main.getMediaItemAt(nextIndex) }.getOrNull() ?: return
+        val failureKey = pairKey(main, nextItem)
+        if (failureKey == secondaryFailureKey &&
+            !CrossfadeHandoffPolicy.canRetrySecondary(
+                failedAttempts = secondaryFailureCount,
+                lastFailureAtMs = secondaryLastFailureAtMs,
+                nowMs = android.os.SystemClock.elapsedRealtime(),
+                remainingMs = remaining,
+                leadMs = leadMs,
+            )
+        ) {
+            return
+        }
         startMix(main, nextIndex, nextItem, leadMs, plan)
     }
 
@@ -855,6 +931,38 @@ object CrossfadeEngine {
                         "主fmt=${PlayerHolder.gainProcessor.lastConfig}",
                 )
 
+                // 1.4.47 次级重试截止：等待出声不得越过交接点。
+                // 旧版固定等 1~1.5s 且失败后 tick 立刻重试，四次重试耗掉曲尾，
+                // 成功时剩余 1.92s 已小于提前量 2.4s，曲线第一轮就退出。
+                fun remainingMs(): Long =
+                    (main.duration - main.currentPosition).coerceAtLeast(0L)
+                fun noteSecondaryFailure() {
+                    val key = pairKey(main, nextItem)
+                    if (key == secondaryFailureKey) {
+                        secondaryFailureCount++
+                    } else {
+                        secondaryFailureKey = key
+                        secondaryFailureCount = 1
+                    }
+                    secondaryLastFailureAtMs = android.os.SystemClock.elapsedRealtime()
+                    AppLog.w(
+                        LOG_TAG,
+                        "次级失败计数=$secondaryFailureCount 剩余=${remainingMs()}ms " +
+                            "lead=${leadMs}ms（封顶/冷却后本曲直切）",
+                    )
+                }
+                val waitBudgetMs = CrossfadeHandoffPolicy.secondaryWaitTimeoutMs(
+                    remainingMs = remainingMs(),
+                    leadMs = leadMs,
+                    baseTimeoutMs = if (preloadedId == nextItem.mediaId) 1_000L else 1_500L,
+                )
+                if (waitBudgetMs <= 0L) {
+                    lastReport = "剩余时间不足以混音，本次直切：剩余=${remainingMs()}ms lead=${leadMs}ms"
+                    AppLog.w(LOG_TAG, lastReport)
+                    resetQuietly()
+                    return@launch
+                }
+
                 // 预加载过就直接开；没预加载过（刚开 App、刚换队列）才现准备。
                 // 两路都在 play 之前把增益 snap 到 0，AudioTrack 初始化时第一帧就是静音。
                 val warm = preloadedId != null && preloadedId == nextItem.mediaId
@@ -878,9 +986,10 @@ object CrossfadeEngine {
                         AppLog.w(LOG_TAG, lastReport)
                         return@launch
                     }
-                    if (!awaitSecondaryAudible(sec, sg, secStartAt, 1_500L)) {
+                    if (!awaitSecondaryAudible(sec, sg, secStartAt, waitBudgetMs)) {
                         lastReport = "次级播放器未出声，本次改为直切：fmt=${sg.lastConfig} frames=${sg.statFrames.get()}"
                         AppLog.w(LOG_TAG, lastReport)
+                        noteSecondaryFailure()
                         resetQuietly()
                         return@launch
                     }
@@ -902,13 +1011,17 @@ object CrossfadeEngine {
                         AppLog.e(LOG_TAG, "次级播放器热启动异常", t)
                         false
                     }
-                    if (!ok || !awaitSecondaryAudible(sec, sg, secStartAt, 1_000L)) {
+                    if (!ok || !awaitSecondaryAudible(sec, sg, secStartAt, waitBudgetMs)) {
                         lastReport = "次级播放器未出声，本次改为直切：fmt=${sg.lastConfig} frames=${sg.statFrames.get()}"
                         AppLog.w(LOG_TAG, lastReport)
+                        noteSecondaryFailure()
                         resetQuietly()
                         return@launch
                     }
                 }
+                secondaryFailureKey = ""
+                secondaryFailureCount = 0
+                secondaryLastFailureAtMs = 0L
                 AppLog.i(
                     LOG_TAG,
                     "次级已出声：sid=${sec.audioSessionId} 增益fmt=${sg.lastConfig} " +
@@ -1007,7 +1120,13 @@ object CrossfadeEngine {
                     val rem = main.duration - pos
                     if (rem <= leadMs || p >= 0.999f ||
                         main.playbackState == Player.STATE_ENDED
-                    ) break
+                    ) {
+                        // 1.4.47 曲线提前退出补齐增益：剩余小于提前量时 p 可能还是 0，
+                        // 旧版直接 break 进 handoff，次级增益仍为 0、主又被关到 0，
+                        // 两路同时静音。退出前先把次级升满、主降到 0 再交接。
+                        applyGains(0f, 1f, "mix-complete", 1f)
+                        break
+                    }
                     delay(16)
                 }
 
@@ -1059,13 +1178,15 @@ object CrossfadeEngine {
             AppLog.i(TIMING_TAG, timing.summary())
             keepSecondary = true
             emergencyHold = true
+            emergencyHoldIndex = nextIndex
             retireJob?.cancel()
             lastReport = reason
             AppLog.e(LOG_TAG, reason)
             isFading = false
             try {
-                mg.snapTo(0f)
+                // 先升次级再关主，绝不两路同时为 0（1.4.47）。
                 sg?.snapTo(1f)
+                mg.snapTo(0f)
                 sec.playWhenReady = true
                 sec.play()
             } catch (t: Throwable) {
@@ -1074,6 +1195,14 @@ object CrossfadeEngine {
         }
 
         if (!alive()) return
+        // 1.4.47 交接前强制兜底增益：先把次级升到 1，再关主。
+        // 曲线若提前退出，次级增益可能仍为 0；旧版只关主不升次级，
+        // 造成下一首两路同时静音。顺序不可交换。
+        try {
+            sg?.snapTo(1f)
+        } catch (t: Throwable) {
+            AppLog.e(LOG_TAG, "交接前升次级增益异常", t)
+        }
         // 交接后两路是同一首歌，EQ 必须直通，否则主播放器会带着半截低频继续播
         PlayerHolder.eqProcessor.snapToBypass()
         secondaryEq?.snapToBypass()
@@ -1115,6 +1244,8 @@ object CrossfadeEngine {
                 AppLog.w(
                     LOG_TAG,
                     "主尚未出声，次级继续兜底 waited=${waited}ms state=${main.playbackState} " +
+                        "isPlaying=${main.isPlaying} playWhenReady=${main.playWhenReady} " +
+                        "suppression=${main.playbackSuppressionReason} " +
                         "loading=${main.isLoading} pos=${runCatching { main.currentPosition }.getOrDefault(-1L)} " +
                         "增益帧=${mg.statFrames.get()} 末次入队距今=" +
                         "${android.os.SystemClock.elapsedRealtime() - mg.lastQueueAtMs}ms",
@@ -1180,7 +1311,9 @@ object CrossfadeEngine {
         var recoveries = 0
         while (true) {
             if (!alive()) return
-            val stalled = main.playbackState != Player.STATE_READY || main.isLoading || !main.isPlaying
+            // 1.4.47：isPlaying=false 单独不算停滞（真机位置/样本都在走却为 false），
+            // 只以非 READY 为停滞信号，出声与否由 awaitMainAudible 按位置+样本判定。
+            val stalled = main.playbackState != Player.STATE_READY
             if (stalled) {
                 if (recoveries >= 3) {
                     holdSecondary("换手期间主播放器反复重缓冲，已保持次级输出")
@@ -1188,8 +1321,8 @@ object CrossfadeEngine {
                 }
                 recoveries++
                 try {
-                    mg.snapTo(0f)
                     sg?.snapTo(1f)
+                    mg.snapTo(0f)
                 } catch (t: Throwable) {
                     AppLog.e(LOG_TAG, "重缓冲时恢复次级增益异常", t)
                 }
@@ -1217,8 +1350,8 @@ object CrossfadeEngine {
         }
 
         try {
-            sg?.snapTo(0f)
             mg.snapTo(1f)
+            sg?.snapTo(0f)
             PlayerHolder.playerOrNull?.volume = 1f
         } catch (t: Throwable) {
             AppLog.e(LOG_TAG, "交接收尾异常", t)
@@ -1264,24 +1397,50 @@ object CrossfadeEngine {
     ): Boolean {
         val deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs
         val mg = PlayerHolder.gainProcessor
-        var lastPos = -1L
+        val framesAtEntry = mg.statFrames.get()
+        var firstPos = -1L
         var stable = 0
         AppLog.i(LOG_TAG, "埋点 awaitMainAudible 开始 timeout=${timeoutMs}ms t=${android.os.SystemClock.elapsedRealtime()}")
         while (android.os.SystemClock.elapsedRealtime() < deadline) {
             val pos = runCatching { player.currentPosition }.getOrDefault(-1L)
-            val advanced = lastPos >= 0L && pos > lastPos
-            lastPos = pos
-            val newData = mg.lastQueueAtMs >= sinceMs && mg.statFrames.get() > 0L
-            val ok = player.playbackState == Player.STATE_READY && player.isPlaying &&
-                newData && pos > afterPositionMs && advanced
+            // 首个采样可能采到 seek 前的旧位置（远大于目标）：位置回落到目标
+            // 附近时重置观察起点，否则 position-firstPos 恒为负、永远误判。
+            if (pos >= 0L && (firstPos < 0L || pos + 400L < firstPos)) firstPos = pos
+            // 新样本证据：入队时刻在 since 之后，或帧计数相对入口有增长。
+            val hasNewFrames = mg.lastQueueAtMs >= sinceMs ||
+                mg.statFrames.get() > framesAtEntry
+            // 1.4.47 放宽判定：不再要求 isPlaying。真机日志主播放器 READY、
+            // 位置持续前进、增益帧持续增加，isPlaying 却为 false，旧判定
+            // 等满 12s 误报未出声。位置真实前进 + 新样本即算出声。
+            val ok = CrossfadeHandoffPolicy.isAudibleSample(
+                playbackStateReady = player.playbackState == Player.STATE_READY,
+                playWhenReady = player.playWhenReady,
+                positionMs = pos,
+                afterPositionMs = afterPositionMs,
+                firstObservedPositionMs = firstPos,
+                hasNewFrames = hasNewFrames,
+            )
             stable = if (ok) stable + 1 else 0
             if (stable >= 3) {
-                AppLog.i(LOG_TAG, "埋点 awaitMainAudible 返回 true t=${android.os.SystemClock.elapsedRealtime()}")
+                AppLog.i(
+                    LOG_TAG,
+                    "埋点 awaitMainAudible 返回 true pos=$pos " +
+                        "isPlaying=${player.isPlaying} suppression=${player.playbackSuppressionReason}",
+                )
                 return true
             }
             delay(20)
         }
-        AppLog.i(LOG_TAG, "埋点 awaitMainAudible 返回 false t=${android.os.SystemClock.elapsedRealtime()}")
+        AppLog.i(
+            LOG_TAG,
+            "埋点 awaitMainAudible 返回 false state=${player.playbackState} " +
+                "isPlaying=${player.isPlaying} playWhenReady=${player.playWhenReady} " +
+                "suppression=${player.playbackSuppressionReason} loading=${player.isLoading} " +
+                "pos=${runCatching { player.currentPosition }.getOrDefault(-1L)} " +
+                "firstPos=$firstPos after=$afterPositionMs " +
+                "framesDelta=${mg.statFrames.get() - framesAtEntry} " +
+                "末次入队距今=${android.os.SystemClock.elapsedRealtime() - mg.lastQueueAtMs}ms",
+        )
         return false
     }
 
@@ -1300,10 +1459,12 @@ object CrossfadeEngine {
             AppLog.w(LOG_TAG, "警告：次级增益链路未处理任何样本(检查 float 输出 / offload / 音频格式)")
         }
         if (keepSecondary) {
-            // 主长时间没出声：次级还在当唯一声源，绝不能恢复主增益或释放次级
+            // 主长时间没出声：次级还在当唯一声源，绝不能恢复主增益或释放次级。
+            // 先确认次级满增益再关主，绝不两路同时为 0；hold 出口由 tick 监控。
             keepSecondary = false
             retireJob?.cancel()
             try {
+                secondaryGain?.snapTo(1f)
                 PlayerHolder.gainProcessor.snapTo(0f)
             } catch (t: Throwable) {
                 AppLog.e(LOG_TAG, "保持次级输出时静音主增益异常", t)
@@ -1349,18 +1510,36 @@ object CrossfadeEngine {
         timeoutMs: Long,
     ): Boolean {
         val deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs
-        var lastPos = -1L
+        val framesAtEntry = sg.statFrames.get()
+        var firstPos = -1L
         var stable = 0
         while (android.os.SystemClock.elapsedRealtime() < deadline) {
             val pos = runCatching { sec.currentPosition }.getOrDefault(-1L)
-            val advanced = lastPos >= 0L && pos > lastPos
-            lastPos = pos
-            val ok = sec.playbackState == Player.STATE_READY && sec.isPlaying &&
-                sg.lastQueueAtMs >= sinceMs && sg.statFrames.get() > 0L && pos > 0L && advanced
+            if (firstPos < 0L && pos >= 0L) firstPos = pos
+            val hasNewFrames = sg.lastQueueAtMs >= sinceMs ||
+                sg.statFrames.get() > framesAtEntry
+            // 与主判定一致（1.4.47）：不要求 isPlaying，位置前进 + 新样本即出声。
+            // 旧判定在次级已处理数万帧时仍报未出声，引发反复重试耗掉曲尾。
+            // afterPositionMs=-1：次级从 0 起播，位置前进 40ms 即满足。
+            val ok = CrossfadeHandoffPolicy.isAudibleSample(
+                playbackStateReady = sec.playbackState == Player.STATE_READY,
+                playWhenReady = sec.playWhenReady,
+                positionMs = pos,
+                afterPositionMs = -1L,
+                firstObservedPositionMs = firstPos,
+                hasNewFrames = hasNewFrames,
+            )
             stable = if (ok) stable + 1 else 0
             if (stable >= 3) return true
             delay(20)
         }
+        AppLog.w(
+            LOG_TAG,
+            "次级出声判定超时 state=${sec.playbackState} isPlaying=${sec.isPlaying} " +
+                "playWhenReady=${sec.playWhenReady} suppression=${sec.playbackSuppressionReason} " +
+                "pos=${runCatching { sec.currentPosition }.getOrDefault(-1L)} firstPos=$firstPos " +
+                "framesDelta=${sg.statFrames.get() - framesAtEntry}",
+        )
         return false
     }
 
